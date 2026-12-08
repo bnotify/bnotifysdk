@@ -200,23 +200,27 @@ internal object SocketManager {
     }
 
     private fun flushPendingEvents() {
-        while (pendingEvents.isNotEmpty()) {
-            val (event, json) = pendingEvents.poll()
-            socket.emit(event, json)
-            Log.d("SocketManager", "Flushed queued event: $event -> $json")
+        while (true) {
+            val next = pendingEvents.poll() ?: break
+            emitNow(next.first, next.second)
+            Log.d("SocketManager", "Flushed queued event: ${next.first} -> ${next.second}")
         }
     }
 
     private fun emitOrQueue(event: String, json: JSONObject) {
         if (::socket.isInitialized && socket.connected()) {
-            socket.emit(event, json)
-            Log.d("SocketManager", "Emitted immediately: $event -> $json")
-            Log.d("FIAM", "SocketManager Flushed queued event: $event -> $json")
+            emitNow(event, json)
         } else {
             pendingEvents.add(Pair(event, json))
             Log.w("SocketManager", "Socket not ready, queued: $event -> $json")
             Log.d("FIAM", "SocketManager not ready, queued: $event -> $json")
         }
+    }
+
+    private fun emitNow(event: String, json: JSONObject) {
+        socket.emit(event, json)
+        Log.d("SocketManager", "Emitted immediately: $event -> $json")
+        Log.d("FIAM", "SocketManager Flushed queued event: $event -> $json")
     }
 
     fun handleNotificationClickedIntent(intent: Intent) {
@@ -362,10 +366,12 @@ internal object SocketManager {
             // Flush pending events
             getSocketConnectListener()?.onConnected()
             flushPendingEvents()
+            mainHandler.post { InAppMessenger.onSocketConnected() }
         }.on(Socket.EVENT_DISCONNECT) { args ->
             isConnectionInProgress = false
             Log.d("SocketManager", "Disconnected: ${args.joinToString()}")
             Log.d("FIAM", "SocketManager: socket disconnected: ${args.joinToString()}")
+            mainHandler.post { InAppMessenger.onSocketDisconnected() }
             if (args.isNotEmpty() && args[0] == "io server disconnect") {
                 Log.d("SocketManager", "Server requested disconnect, not reconnecting")
             } else {
@@ -374,18 +380,17 @@ internal object SocketManager {
         }.on(Socket.EVENT_CONNECT_ERROR) { args ->
             isConnectionInProgress = false
             Log.e("SocketManager", "Connection error: ${args[0]}")
+            mainHandler.post { InAppMessenger.onSocketDisconnected() }
             reconnect()
         }.on(EVENT_ON_MESSAGE_RECEIVED) { args ->
 //            handleMessage(args[0] as? JSONObject)
             askNotificationPermission(args[0] as? JSONObject)
         }.on(EVENT_IN_APP_MESSAGE_SHOW) { args ->
-            Log.d("FIAM", "BNotify InAppMessenger: ${args[0].toString()}")
-            val app: Application = BNotifyApp.getApplication() ?: return@on
-            val response: String = args[0].toString()
-            Log.d("InAppMessenger", "BNotify InAppMessenger: ${response}")
-            val campaign = Gson().fromJson(response, com.convex.bnotifysdk.inappmessaging.model.CampaignModel::class.java)
-            InAppMessenger.init(app, response)
-            InAppMessenger.logEvent(campaign.trigger.event)
+            val raw = if (args.isEmpty() || args[0] == null) "" else args[0].toString()
+            Log.d("FIAM", "BNotify InAppMessenger: $raw")
+            val context = BNotifyApp.getApplication()
+                ?: if (::appContext.isInitialized) appContext else return@on
+            mainHandler.post { InAppMessenger.onServerPayload(context, raw) }
         }.on(EVENT_REGISTERED) { args ->
             val token_model = Gson().fromJson(args[0].toString(), BNotifyTokenModel::class.java)
             BNotifyApp.getTokenListener()?.onNewToken(token_model.token)

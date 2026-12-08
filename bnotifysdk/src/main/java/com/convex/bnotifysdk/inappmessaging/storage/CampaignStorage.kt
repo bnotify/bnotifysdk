@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.convex.bnotifysdk.inappmessaging.model.CampaignModel
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
@@ -23,15 +24,32 @@ object CampaignStorage {
         }
 
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val count = prefs.getInt(campaign.id, 0)
+        val count = prefs.getInt(impressionKey(campaign.id), 0)
         return count < campaign.limits.maxPerDay
     }
 
     fun markShown(context: Context, campaign: CampaignModel) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val count = prefs.getInt(campaign.id, 0) + 1
+        val key = impressionKey(campaign.id)
+        val count = prefs.getInt(key, 0) + 1
         Log.d("FIAM.Headless", "DIALOG SHOWING COUNT: $count")
-        prefs.edit().putInt(campaign.id, count).apply()
+        prefs.edit().putInt(key, count).apply()
+    }
+
+    /** Gives back one impression when a dialog was closed before it counted as a real view. */
+    fun refundShown(context: Context, campaignId: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val key = impressionKey(campaignId)
+        val count = prefs.getInt(key, 0)
+        if (count <= 0) return
+        prefs.edit().putInt(key, count - 1).apply()
+    }
+
+    /** UTC day key, same window iOS uses for `maxPerDay`. */
+    fun impressionKey(campaignId: String, now: Long = System.currentTimeMillis()): String {
+        val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        formatter.timeZone = TimeZone.getTimeZone("UTC")
+        return "$campaignId.${formatter.format(Date(now))}"
     }
 
     /** Save campaigns raw JSON to disk */
@@ -44,6 +62,12 @@ object CampaignStorage {
     fun getCachedCampaigns(context: Context): String? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return prefs.getString(KEY_CACHE, null)
+    }
+
+    /** Drops the cached campaign. Daily impression counts stay so a resume still respects maxPerDay. */
+    fun clearCachedCampaign(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefs.edit().remove(KEY_CACHE).apply()
     }
 
     /** Parse ISO8601 dates safely (supports with/without milliseconds) */

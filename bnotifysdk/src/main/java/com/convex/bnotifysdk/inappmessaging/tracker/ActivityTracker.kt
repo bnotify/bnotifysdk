@@ -13,8 +13,12 @@ import org.json.JSONObject
 object ActivityTracker : Application.ActivityLifecycleCallbacks {
     private var startedCount = 0
     private var currentActivity: Activity? = null
+    private var registeredApp: Application? = null
 
     fun register(app: Application) {
+        if (registeredApp === app) return
+        registeredApp?.unregisterActivityLifecycleCallbacks(this)
+        registeredApp = app
         app.registerActivityLifecycleCallbacks(this)
     }
 

@@ -44,6 +44,25 @@ object InAppMessenger {
     @Volatile
     private var presentationEnabled: Boolean = true
 
+    /** Applies one `inapp:show` body. Caching does not display the campaign or spend `maxPerDay`. */
+    fun onServerPayload(context: Context, raw: String) {
+        when (InAppPayload.decide(raw)) {
+            InAppPayload.Decision.CLEAR -> clearInactiveCampaign(context)
+            InAppPayload.Decision.KEEP ->
+                Log.w("FIAM.Headless", "Ignoring in-app payload; cached campaign unchanged")
+            InAppPayload.Decision.REPLACE -> init(context, raw)
+        }
+    }
+
+    /** Hides in-app UI while the socket is down. The cached campaign stays for the next connection. */
+    fun onSocketDisconnected() {
+        dismissVisibleMessage()
+    }
+
+    fun onSocketConnected() {
+        flushPendingQueueIfAny()
+    }
+
     fun init(context: Context, response: String) {
         CampaignStorage.saveCachedCampaigns(context, response)
         val app = ContextUtils.getApplication(context)
@@ -81,16 +100,33 @@ object InAppMessenger {
 
         CampaignFetcher.fetch(context) { fetched ->
             campaigns = fetched
-            logEvent(campaigns?.trigger?.event!!)
-            Log.i("FIAM.Headless", "Successfully fetched messages from backend")
+            Log.i("FIAM.Headless", "Cached in-app campaign ${fetched?.id ?: "none"}")
         }
     }
 
     fun logEvent(eventName: String) {
-        val response = CampaignStorage.getCachedCampaigns(application)!!
-        campaigns = Gson().fromJson(response, CampaignModel::class.java)
+        if (!::application.isInitialized) {
+            Log.d("FIAM.Headless", "logEvent $eventName: in-app runtime is not started")
+            return
+        }
+        val response = CampaignStorage.getCachedCampaigns(application)
+        if (response.isNullOrBlank()) {
+            Log.d("FIAM.Headless", "logEvent $eventName: no cached campaign")
+            return
+        }
+        val parsed = try {
+            Gson().fromJson(response, CampaignModel::class.java)
+        } catch (e: Exception) {
+            Log.w("FIAM.Headless", "logEvent $eventName: cached campaign unreadable", e)
+            return
+        }
+        if (parsed == null) {
+            Log.d("FIAM.Headless", "logEvent $eventName: no cached campaign")
+            return
+        }
+        campaigns = parsed
         Log.d("FIAM.Headless", "logEvent: $eventName")
-        val campaign = CampaignMatcher.match(campaigns!!, eventName)
+        val campaign = CampaignMatcher.match(parsed, eventName)
         campaign?.let {
 
             Log.d("FIAM.Show", "Can Show: ${CampaignStorage.canShow(application, it)}")
@@ -135,6 +171,12 @@ object InAppMessenger {
     }
 
     internal fun showCampaign(campaign: CampaignModel) {
+        if (!SocketManager.isConnected()) {
+            Log.d("FIAM.Headless", "Socket offline; enqueuing campaign: ${campaign.id}")
+            enqueueCampaign(campaign)
+            dismissVisibleMessage()
+            return
+        }
         if (!presentationAllowed()) {
             Log.d("FIAM.Headless", "Presentation gated; enqueuing campaign: ${campaign.id}")
             enqueueCampaign(campaign)
@@ -163,10 +205,12 @@ object InAppMessenger {
         }
     }
 
-    /**
-     * Closes a message that was already presented. Does not enqueue it again:
-     * that presentation already counted toward `maxPerDay`.
-     */
+    private fun clearInactiveCampaign(context: Context) {
+        CampaignStorage.clearCachedCampaign(context)
+        synchronized(pendingQueue) { pendingQueue.clear() }
+        dismissVisibleMessage()
+    }
+
     private fun dismissVisibleMessage() {
         val activity = ActivityTracker.getCurrentActivity() as? FragmentActivity ?: return
         val fragment = activity.supportFragmentManager.findFragmentByTag("InAppMessage") as? BaseMessageFragment
